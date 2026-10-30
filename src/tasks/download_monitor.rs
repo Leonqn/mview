@@ -1,8 +1,9 @@
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use anyhow::Result;
+use regex::Regex;
 use tracing::{debug, error, info, warn};
 
 use crate::db::models::Notification;
@@ -448,53 +449,62 @@ async fn organize_series_files(
         state.config.paths.tv_dir.clone()
     };
     let season_number = db_torrent.season_number.unwrap_or(1);
+    // Multi-season packs ("Сезон: 1-3 / Серии: 1-70 из 70") often number episodes straight
+    // through, and their season split rarely matches TMDB's. Map them across the DB seasons
+    // starting at the torrent's season instead of piling everything into one.
+    let is_season_pack = crate::search::title_season_numbers(&db_torrent.title).len() > 1;
 
-    // Get episodes for the season from DB
+    // Episodes in scope as (season_number, episode), ordered by season then episode
     let media_id = media.id;
     let pool = state.db.clone();
-    let seasons = tokio::task::spawn_blocking(move || {
+    let episodes = tokio::task::spawn_blocking(move || {
         let conn = pool.get()?;
-        queries::get_seasons_for_media(&conn, media_id)
+        let mut out = Vec::new();
+        for season in queries::get_seasons_for_media(&conn, media_id)? {
+            let in_scope = if is_season_pack {
+                season.season_number >= season_number
+            } else {
+                season.season_number == season_number
+            };
+            if in_scope {
+                let eps = queries::get_episodes_for_season(&conn, season.id)?;
+                out.extend(eps.into_iter().map(|e| (season.season_number, e)));
+            }
+        }
+        out.sort_by_key(|(s, e)| (*s, e.episode_number));
+        Ok::<_, anyhow::Error>(out)
     })
     .await??;
-
-    let season = seasons.iter().find(|s| s.season_number == season_number);
-
-    let episodes = if let Some(season) = season {
-        let season_id = season.id;
-        let pool = state.db.clone();
-        tokio::task::spawn_blocking(move || {
-            let conn = pool.get()?;
-            queries::get_episodes_for_season(&conn, season_id)
-        })
-        .await??
-    } else {
-        Vec::new()
-    };
 
     // Sort video files by extracted episode number, falling back to natural filename order
     let mut sorted_files: Vec<_> = video_files.to_vec();
     sorted_files.sort_by_key(|f| extract_episode_number(&f.name).unwrap_or(i64::MAX));
 
-    // Episodes sorted by episode_number for positional matching
-    let mut sorted_episodes: Vec<_> = episodes.iter().collect();
-    sorted_episodes.sort_by_key(|e| e.episode_number);
-
     // If file count matches episode count, map by position. This handles cases like
     // Beatrice-Raws where files 00-12 correspond to DB episodes 1-13.
-    let use_positional_mapping = !sorted_episodes.is_empty()
-        && sorted_files.len() == sorted_episodes.len()
+    let use_positional_mapping = !is_season_pack
+        && !episodes.is_empty()
+        && sorted_files.len() == episodes.len()
         && sorted_files
             .iter()
             .all(|f| extract_episode_number(&f.name).is_some());
 
     for (idx, file) in sorted_files.iter().enumerate() {
-        let (episode_number, episode) = if use_positional_mapping {
-            let ep = sorted_episodes[idx];
-            (ep.episode_number, Some(ep))
+        let file_num = extract_episode_number(&file.name);
+        let (season_number, episode_number, episode) = if use_positional_mapping {
+            let (s, ep) = &episodes[idx];
+            (*s, ep.episode_number, Some(ep))
+        } else if is_season_pack {
+            resolve_pack_episode(&file.name, file_num, &episodes)
+                .map(|(s, ep)| (s, ep.episode_number, Some(ep)))
+                .unwrap_or((season_number, file_num.unwrap_or((idx as i64) + 1), None))
         } else {
-            let num = extract_episode_number(&file.name).unwrap_or((idx as i64) + 1);
-            (num, episodes.iter().find(|e| e.episode_number == num))
+            let num = file_num.unwrap_or((idx as i64) + 1);
+            let ep = episodes
+                .iter()
+                .map(|(_, e)| e)
+                .find(|e| e.episode_number == num);
+            (season_number, num, ep)
         };
 
         let episode_title = episode.and_then(|e| e.title.as_deref());
@@ -530,10 +540,12 @@ async fn organize_series_files(
             .await??;
         }
 
-        // Organize companion files matching this episode
+        // Organize companion files matching this episode (by the number in the file name,
+        // which may differ from the DB episode number after positional/pack mapping)
+        let companion_num = file_num.unwrap_or(episode_number);
         let ep_companions: Vec<_> = companion_files
             .iter()
-            .filter(|c| extract_episode_number(&c.name) == Some(episode_number))
+            .filter(|c| extract_episode_number(&c.name) == Some(companion_num))
             .copied()
             .collect();
         organize_companions(&ep_companions, &dest, save_path).await?;
@@ -548,6 +560,34 @@ async fn organize_series_files(
     }
 
     Ok(())
+}
+
+/// Pick the DB episode for a file from a multi-season pack. An explicit `SxxEyy` that exists
+/// in the DB wins; otherwise the number is treated as absolute across the in-scope seasons
+/// (1 = first episode of the torrent's season), ignoring the release's own season labels.
+fn resolve_pack_episode<'a>(
+    filename: &str,
+    file_num: Option<i64>,
+    episodes: &'a [(i64, crate::db::models::Episode)],
+) -> Option<(i64, &'a crate::db::models::Episode)> {
+    static SXXEYY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\bS(\d{1,2})E(\d{1,4})").unwrap());
+    if let Some(caps) = SXXEYY_RE.captures(filename) {
+        let s = caps[1].parse::<i64>().ok();
+        let e = caps[2].parse::<i64>().ok();
+        if let Some((season, ep)) = episodes
+            .iter()
+            .find(|(sn, ep)| Some(*sn) == s && Some(ep.episode_number) == e)
+        {
+            return Some((*season, ep));
+        }
+    }
+    let index = usize::try_from(file_num?.checked_sub(1)?).ok()?;
+    episodes
+        .iter()
+        .filter(|(_, e)| e.episode_number > 0)
+        .nth(index)
+        .map(|(s, e)| (*s, e))
 }
 
 /// Organize companion files (subtitles, external audio) next to a video file.
@@ -654,6 +694,20 @@ fn extract_episode_number(filename: &str) -> Option<i64> {
         }
     }
 
+    // Russian "N серия" / transliterated "N.serija" — the number precedes the keyword,
+    // often inside parentheses next to a season and total count:
+    // "Realnye.pacany.(1.sezon.01.serija.iz.70).2010.avi".
+    static SERIJA_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|\D)(\d{1,4})[\s._-]*(?:serija|seriya|seria|серия)").unwrap()
+    });
+    if let Some(n) = SERIJA_RE
+        .captures(filename)
+        .and_then(|c| c.get(1))
+        .and_then(|m| m.as_str().parse::<i64>().ok())
+    {
+        return Some(n);
+    }
+
     // Fallback: extract the last episode-like digit group.
     let stem = Path::new(filename)
         .file_stem()
@@ -702,6 +756,8 @@ fn extract_episode_number(filename: &str) -> Option<i64> {
     // Cap raised to 10000 so long-running anime (One Piece 1100+) still parse.
     let resolution_numbers: &[i64] = &[240, 360, 480, 720, 1080, 2160, 4320];
     let mut last_num = None;
+    // Release years ("Show.05.2010.avi") trail the episode; only use one when nothing else matched.
+    let mut last_year = None;
     let chars_vec: Vec<char> = cleaned.chars().collect();
     let mut i = 0;
     while i < chars_vec.len() {
@@ -730,13 +786,17 @@ fn extract_episode_number(filename: &str) -> Option<i64> {
                 && !is_codec
                 && !resolution_numbers.contains(&n)
             {
-                last_num = Some(n);
+                if num_str.len() == 4 && (1900..2100).contains(&n) {
+                    last_year = Some(n);
+                } else {
+                    last_num = Some(n);
+                }
             }
         } else {
             i += 1;
         }
     }
-    last_num
+    last_num.or(last_year)
 }
 
 /// Trigger Plex library scan for specific paths, logging errors without failing.
@@ -1008,6 +1068,69 @@ mod tests {
             extract_episode_number("Some Show - [12] [1080p].mkv"),
             Some(12)
         );
+    }
+
+    #[test]
+    fn test_extract_episode_number_serija() {
+        // Regression: the paren group was stripped and the release year won → S01E2010.
+        assert_eq!(
+            extract_episode_number("Realnye.pacany.(1.sezon.01.serija.iz.70).2010.XviD.DVDRip.avi"),
+            Some(1)
+        );
+        assert_eq!(
+            extract_episode_number("Realnye.pacany.(3.sezon.70.serija.iz.70).2011.XviD.DVDRip.avi"),
+            Some(70)
+        );
+        assert_eq!(extract_episode_number("Сериал 5 серия.avi"), Some(5));
+    }
+
+    #[test]
+    fn test_extract_episode_number_prefers_non_year() {
+        assert_eq!(extract_episode_number("Show.05.2010.avi"), Some(5));
+        assert_eq!(extract_episode_number("Show (05) 2010.avi"), Some(5));
+        // A lone year-like number is still returned
+        assert_eq!(extract_episode_number("Show.2010.avi"), Some(2010));
+    }
+
+    fn ep(season_id: i64, episode_number: i64) -> crate::db::models::Episode {
+        crate::db::models::Episode {
+            id: season_id * 1000 + episode_number,
+            season_id,
+            episode_number,
+            title: None,
+            air_date: None,
+            downloaded: false,
+            file_path: None,
+        }
+    }
+
+    #[test]
+    fn test_resolve_pack_episode_absolute() {
+        // TMDB: S1 = 50 eps, S2 = 40 eps; release labels 51-70 as "3 sezon"
+        let episodes: Vec<_> = (1..=50)
+            .map(|n| (1, ep(1, n)))
+            .chain((1..=40).map(|n| (2, ep(2, n))))
+            .collect();
+        let name = "Realnye.pacany.(1.sezon.01.serija.iz.70).2010.avi";
+        let r = resolve_pack_episode(name, Some(1), &episodes).unwrap();
+        assert_eq!((r.0, r.1.episode_number), (1, 1));
+        let name = "Realnye.pacany.(2.sezon.50.serija.iz.70).2011.avi";
+        let r = resolve_pack_episode(name, Some(50), &episodes).unwrap();
+        assert_eq!((r.0, r.1.episode_number), (1, 50));
+        let name = "Realnye.pacany.(3.sezon.51.serija.iz.70).2011.avi";
+        let r = resolve_pack_episode(name, Some(51), &episodes).unwrap();
+        assert_eq!((r.0, r.1.episode_number), (2, 1));
+        assert!(resolve_pack_episode("x.avi", Some(91), &episodes).is_none());
+    }
+
+    #[test]
+    fn test_resolve_pack_episode_sxxeyy() {
+        let episodes: Vec<_> = (1..=10)
+            .map(|n| (1, ep(1, n)))
+            .chain((1..=10).map(|n| (2, ep(2, n))))
+            .collect();
+        let r = resolve_pack_episode("Show.S02E03.mkv", Some(3), &episodes).unwrap();
+        assert_eq!((r.0, r.1.episode_number), (2, 3));
     }
 
     #[test]
