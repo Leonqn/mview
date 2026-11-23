@@ -37,17 +37,39 @@ pub fn movie_dest_path(
     PathBuf::from(movies_dir).join(&folder_name).join(file_name)
 }
 
-/// Return the Plex series root folder: `{tv_dir}/Title`.
-pub fn series_dir_path(tv_dir: &str, title: &str) -> PathBuf {
-    PathBuf::from(tv_dir).join(sanitize_filename(title))
+/// Resolve the Plex series root folder.
+///
+/// Existing `{base_dir}/Title` folders are reused so shows organized before the
+/// naming change stay in place. New shows with a TMDB id get
+/// `{base_dir}/Title (Year) {tmdb-ID}` so Plex matches the right show even
+/// when the localized title collides with another one.
+pub fn series_dir_path(
+    base_dir: &str,
+    title: &str,
+    year: Option<i64>,
+    tmdb_id: Option<i64>,
+) -> PathBuf {
+    let safe_title = sanitize_filename(title);
+    let legacy = PathBuf::from(base_dir).join(&safe_title);
+    let Some(tmdb_id) = tmdb_id else {
+        return legacy;
+    };
+    if legacy.exists() {
+        return legacy;
+    }
+    let folder = match year {
+        Some(y) => format!("{safe_title} ({y}) {{tmdb-{tmdb_id}}}"),
+        None => format!("{safe_title} {{tmdb-{tmdb_id}}}"),
+    };
+    PathBuf::from(base_dir).join(folder)
 }
 
 /// Generate the Plex-compatible destination path for a TV episode file.
 ///
-/// Format: `{tv_dir}/Title/Season XX/Title - SXXEXX - Episode Name.ext`
+/// Format: `{series_dir}/Season XX/Title - SXXEXX - Episode Name.ext`
 /// If episode_title is None, omits the episode name part.
 pub fn episode_dest_path(
-    tv_dir: &str,
+    series_dir: &Path,
     series_title: &str,
     season_number: i64,
     episode_number: i64,
@@ -78,10 +100,7 @@ pub fn episode_dest_path(
         }
     };
 
-    PathBuf::from(tv_dir)
-        .join(&safe_series)
-        .join(season_folder)
-        .join(file_name)
+    series_dir.join(season_folder).join(file_name)
 }
 
 /// Organize a single file by creating a hardlink at the destination.
@@ -315,7 +334,7 @@ mod tests {
     #[test]
     fn test_episode_dest_path_with_title() {
         let result = episode_dest_path(
-            "/media/tv",
+            Path::new("/media/tv/Breaking Bad"),
             "Breaking Bad",
             1,
             1,
@@ -330,7 +349,14 @@ mod tests {
 
     #[test]
     fn test_episode_dest_path_without_title() {
-        let result = episode_dest_path("/media/tv", "Breaking Bad", 2, 5, None, "episode.mp4");
+        let result = episode_dest_path(
+            Path::new("/media/tv/Breaking Bad"),
+            "Breaking Bad",
+            2,
+            5,
+            None,
+            "episode.mp4",
+        );
         assert_eq!(
             result,
             PathBuf::from("/media/tv/Breaking Bad/Season 02/Breaking Bad - S02E05.mp4")
@@ -339,7 +365,14 @@ mod tests {
 
     #[test]
     fn test_episode_dest_path_with_empty_title() {
-        let result = episode_dest_path("/media/tv", "Show", 1, 3, Some(""), "ep.mkv");
+        let result = episode_dest_path(
+            Path::new("/media/tv/Show"),
+            "Show",
+            1,
+            3,
+            Some(""),
+            "ep.mkv",
+        );
         assert_eq!(
             result,
             PathBuf::from("/media/tv/Show/Season 01/Show - S01E03.mkv")
@@ -349,7 +382,7 @@ mod tests {
     #[test]
     fn test_episode_dest_path_double_digit_season() {
         let result = episode_dest_path(
-            "/media/tv",
+            Path::new("/media/tv/Simpsons"),
             "Simpsons",
             12,
             15,
@@ -383,7 +416,7 @@ mod tests {
     #[test]
     fn test_episode_dest_path_sanitizes_special_chars() {
         let result = episode_dest_path(
-            "/media/tv",
+            Path::new("/media/tv/What If..._"),
             "What If...?",
             1,
             1,
@@ -393,6 +426,37 @@ mod tests {
         let path_str = result.to_string_lossy();
         assert!(!path_str.contains('?'));
         assert!(path_str.contains("What If..._"));
+    }
+
+    #[test]
+    fn test_series_dir_path_new_show_gets_tmdb_hint() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_str().unwrap();
+        let result = series_dir_path(base, "Слепой", Some(2022), Some(158865));
+        assert_eq!(result, tmp.path().join("Слепой (2022) {tmdb-158865}"));
+    }
+
+    #[test]
+    fn test_series_dir_path_without_year() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().to_str().unwrap();
+        let result = series_dir_path(base, "Show: X", None, Some(1));
+        assert_eq!(result, tmp.path().join("Show_ X {tmdb-1}"));
+    }
+
+    #[test]
+    fn test_series_dir_path_reuses_existing_folder() {
+        let tmp = TempDir::new().unwrap();
+        std::fs::create_dir(tmp.path().join("Офис")).unwrap();
+        let base = tmp.path().to_str().unwrap();
+        let result = series_dir_path(base, "Офис", Some(2005), Some(2316));
+        assert_eq!(result, tmp.path().join("Офис"));
+    }
+
+    #[test]
+    fn test_series_dir_path_without_tmdb_id() {
+        let result = series_dir_path("/media/anime", "Fate/Zero", Some(2011), None);
+        assert_eq!(result, PathBuf::from("/media/anime/Fate_Zero"));
     }
 
     #[test]

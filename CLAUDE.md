@@ -47,7 +47,7 @@ info!("Deleted torrent {}", torrent_id);                         // bad
 
 **Templates:** server-rendered HTML via minijinja. HTMX drives partial updates with `hx-get`/`hx-post` targeting element IDs with `hx-swap="innerHTML"` or `outerHTML`.
 
-**Plex layout:** `{anime_dir|tv_dir}/{Series Title}/Season NN/{Series Title} - SNNEMM - {Episode Title}.ext`. Movies: `{movies_dir}/{Title} ({Year})/{Title} ({Year}).ext`.
+**Plex layout:** `{anime_dir|tv_dir}/{Series Title} ({Year}) {tmdb-ID}/Season NN/{Series Title} - SNNEMM - {Episode Title}.ext`. Movies: `{movies_dir}/{Title} ({Year})/{Title} ({Year}).ext`. The `({Year}) {tmdb-ID}` suffix applies only to new shows with a TMDB id — `organizer::series_dir_path` reuses an existing plain `{Series Title}` folder, so all series path consumers must go through it.
 
 **Hardlinks:** `organizer::organize_file` prefers hard links, falls back to copy with a warning. Copy fallback doubles disk usage — log a WARN.
 

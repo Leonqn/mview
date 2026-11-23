@@ -237,13 +237,9 @@ async fn process_completed_torrent(
                     save_path,
                 )
                 .await?;
-                let safe_title =
-                    organizer::episode_dest_path(base_dir, &media.title, 1, 1, None, "dummy.mkv");
-                safe_title
-                    .parent()
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|| base_dir.to_string())
+                organizer::series_dir_path(base_dir, &media.title, media.year, media.tmdb_id)
+                    .to_string_lossy()
+                    .into_owned()
             }
             _ => {
                 warn!(
@@ -448,6 +444,7 @@ async fn organize_series_files(
     } else {
         state.config.paths.tv_dir.clone()
     };
+    let series_dir = organizer::series_dir_path(&tv_dir, &media.title, media.year, media.tmdb_id);
     let season_number = db_torrent.season_number.unwrap_or(1);
     // Multi-season packs ("Сезон: 1-3 / Серии: 1-70 из 70") often number episodes straight
     // through, and their season split rarely matches TMDB's. Map them across the DB seasons
@@ -512,7 +509,7 @@ async fn organize_series_files(
         let safe_name = sanitize_path(&file.name);
         let source = Path::new(save_path).join(&safe_name);
         let dest = organizer::episode_dest_path(
-            &tv_dir,
+            &series_dir,
             &media.title,
             season_number,
             episode_number,

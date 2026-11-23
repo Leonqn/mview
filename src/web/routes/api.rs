@@ -741,6 +741,8 @@ async fn track_anime(state: &AppState, anilist_id: i64) -> anyhow::Result<i64> {
         } else {
             state.config.paths.tv_dir.clone()
         };
+        let series_dir =
+            crate::plex::organizer::series_dir_path(&plex_dir, &m.title, m.year, m.tmdb_id);
 
         let season_data = build_anime_season_data(&chain);
         let upgrade_rating = crate::anilist::models::rating_from_score(clicked.average_score);
@@ -766,7 +768,7 @@ async fn track_anime(state: &AppState, anilist_id: i64) -> anyhow::Result<i64> {
                         // Try common video extensions at the canonical Plex path
                         for ext in ["mkv", "mp4", "avi", "ts"] {
                             let dest = crate::plex::organizer::episode_dest_path(
-                                &plex_dir,
+                                &series_dir,
                                 &media_title,
                                 sn,
                                 ep.episode_number,
@@ -1185,15 +1187,28 @@ async fn plex_scan_media(
     .await??
     .ok_or_else(|| anyhow::anyhow!("media not found"))?;
 
-    let dir = match media.media_type.as_str() {
-        "anime" if !state.config.paths.anime_dir.is_empty() => state.config.paths.anime_dir.clone(),
-        "movie" => state.config.paths.movies_dir.clone(),
-        _ => state.config.paths.tv_dir.clone(),
-    };
-
-    let path = crate::plex::organizer::series_dir_path(&dir, &media.title)
-        .to_string_lossy()
-        .into_owned();
+    use crate::plex::organizer;
+    let path = match media.media_type.as_str() {
+        "movie" => organizer::movie_dest_path(
+            &state.config.paths.movies_dir,
+            &media.title,
+            media.year,
+            "dummy.mkv",
+        )
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| state.config.paths.movies_dir.clone().into()),
+        media_type => {
+            let dir = if media_type == "anime" && !state.config.paths.anime_dir.is_empty() {
+                &state.config.paths.anime_dir
+            } else {
+                &state.config.paths.tv_dir
+            };
+            organizer::series_dir_path(dir, &media.title, media.year, media.tmdb_id)
+        }
+    }
+    .to_string_lossy()
+    .into_owned();
 
     info!(media_id, title = media.title, path, "triggering plex scan");
     crate::plex::client::scan(&state, &[path]).await;
