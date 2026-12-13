@@ -110,7 +110,13 @@ pub fn build_queries(
         if season_name != search_name && !is_generic_season_name(season_name) {
             narrow.push(season_name.to_string());
         }
-        let (primary, fallback) = layer(narrow);
+        let (mut primary, fallback) = layer(narrow);
+        // Single-season shows and miniseries are usually released without any
+        // season marker ("Серии: 1-10 из 10"), so "Title Сезон 1" misses them.
+        // Title + year is specific enough; no year-less variant (that is broad).
+        if season.season_number == 1 {
+            primary.extend(years.iter().map(|y| format!("{} {}", search_name, y)));
+        }
         SearchQueries {
             primary,
             fallback,
@@ -341,6 +347,23 @@ mod tests {
 
         assert_eq!(sq.primary[0], "Grimm Season 1");
         assert!(sq.fallback.is_empty());
+        assert!(!sq.primary.contains(&"Grimm".to_string()));
+    }
+
+    #[test]
+    fn test_series_first_season_adds_title_year_query() {
+        let media = test_media(Some(2005));
+
+        let sq = build_queries(&media, &test_season(1), 1, Some(2005));
+        assert!(sq.primary.contains(&"Grimm 2005".to_string()));
+        assert!(!sq.fallback.contains(&"Grimm".to_string()));
+
+        let sq = build_queries(&media, &test_season(2), 2, Some(2006));
+        assert!(
+            !sq.primary
+                .iter()
+                .any(|q| q == "Grimm 2006" || q == "Grimm 2005")
+        );
     }
 
     #[test]
